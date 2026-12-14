@@ -1,0 +1,533 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SecureVault — Sepolia Capstone dApp</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/ethers/6.13.4/ethers.umd.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen font-sans">
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useCallback } = React;
+
+    // Replace with your deployed SecureVault Sepolia address
+    const CONTRACT_ADDRESS = "0xYOUR_DEPLOYED_SEPOLIA_CONTRACT_ADDRESS";
+    const SEPOLIA_RPC = "https://ethereum-sepolia-rpc.publicnode.com";
+    const SEPOLIA_CHAIN_ID = 11155111n;
+
+    const CONTRACT_ABI = [
+      "function owner() view returns (address)",
+      "function paused() view returns (bool)",
+      "function totalDeposits() view returns (uint256)",
+      "function balances(address) view returns (uint256)",
+      "function bonusBalances(address) view returns (uint256)",
+      "function deposit() payable",
+      "function withdraw()",
+      "function claimBonus()",
+      "function setPaused(bool _paused)",
+      "function creditUserBonus(address user, uint256 amount) payable"
+    ];
+
+    function formatError(err) {
+      if (!err) return "Unknown error occurred.";
+      if (err.code === 4001 || err.code === "ACTION_REJECTED") {
+        return "Transaction rejected by user.";
+      }
+      if (err.code === "INSUFFICIENT_FUNDS") {
+        return "Insufficient Sepolia ETH to cover amount + gas fee.";
+      }
+      if (err.reason) return `Contract reverted: ${err.reason}`;
+      if (err.shortMessage) return err.shortMessage;
+      return err.message || "Transaction failed.";
+    }
+
+    function App() {
+      const [walletMode, setWalletMode] = useState(""); // "" | "burner" | "injected"
+      const [signer, setSigner] = useState(null);
+      const [account, setAccount] = useState("");
+      const [burnerKey, setBurnerKey] = useState("");
+
+      const [isOwner, setIsOwner] = useState(false);
+      const [isPaused, setIsPaused] = useState(false);
+
+      const [walletEth, setWalletEth] = useState("0");
+      const [vaultBalance, setVaultBalance] = useState("0");
+      const [bonusBalance, setBonusBalance] = useState("0");
+      const [totalVaultEth, setTotalVaultEth] = useState("0");
+
+      const [depositInput, setDepositInput] = useState("0.002");
+      const [bonusRecipient, setBonusRecipient] = useState("");
+      const [bonusAmount, setBonusAmount] = useState("0.001");
+
+      // Pending & Error UI States
+      const [pendingState, setPendingState] = useState("");
+      const [pendingLabel, setPendingLabel] = useState("");
+      const [txHash, setTxHash] = useState("");
+      const [errorMsg, setErrorMsg] = useState("");
+      const [successMsg, setSuccessMsg] = useState("");
+
+      const isBusy = pendingState !== "";
+      const readProvider = new ethers.JsonRpcProvider(SEPOLIA_RPC);
+
+      const loadContractData = useCallback(async (userAddr) => {
+        if (!userAddr) return;
+        if (!ethers.isAddress(CONTRACT_ADDRESS)) {
+          setErrorMsg("Set your deployed Sepolia CONTRACT_ADDRESS in index.html first.");
+          return;
+        }
+        try {
+          const rawWalletBal = await readProvider.getBalance(userAddr);
+          setWalletEth(ethers.formatEther(rawWalletBal));
+
+          const vault = new ethers.Contract(CONTRACT_ADDRESS, CONTRACT_ABI, readProvider);
+          const [uBal, bBal, tDep, ownerAddr, pausedState] = await Promise.all([
+            vault.balances(userAddr),
+            vault.bonusBalances(userAddr),
+            vault.totalDeposits(),
+            vault.owner(),
+            vault.paused()
+          ]);
+
+          setVaultBalance(ethers.formatEther(uBal));
+          setBonusBalance(ethers.formatEther(bBal));
+          setTotalVaultEth(ethers.formatEther(tDep));
+          setIsOwner(ownerAddr.toLowerCase() === userAddr.toLowerCase());
+          setIsPaused(pausedState);
+        } catch (err) {
+          console.error(err);
+          setErrorMsg("Could not read contract data from Sepolia. Check CONTRACT_ADDRESS.");
+        }
+      }, []);
+
+      // Option 1: Zero-extension Burner Wallet stored in localStorage
+      const connectBurnerWallet = async () => {
+        setErrorMsg("");
+        setSuccessMsg("");
+        try {
+          setPendingState("connecting");
+          setPendingLabel("Initializing Sepolia Burner Wallet...");
+
+          let pk = localStorage.getItem("sepolia_burner_pk");
+          if (!pk) {
+            const randomWallet = ethers.Wallet.createRandom();
+            pk = randomWallet.privateKey;
+            localStorage.setItem("sepolia_burner_pk", pk);
+          }
+
+          const connectedSigner = new ethers.Wallet(pk, readProvider);
+          const addr = await connectedSigner.getAddress();
+
+          setSigner(connectedSigner);
+          setAccount(addr);
+          setBurnerKey(pk);
+          setBonusRecipient(addr);
+          setWalletMode("burner");
+
+          await loadContractData(addr);
+          setSuccessMsg("Connected with in-browser Sepolia Burner Wallet (no extension needed).");
+        } catch (err) {
+          setErrorMsg(formatError(err));
+        } finally {
+          setPendingState("");
+          setPendingLabel("");
+        }
+      };
+
+      // Option 2: Any Browser Extension Wallet (Coinbase, Rabby, Brave, MetaMask)
+      const connectInjectedWallet = async () => {
+        setErrorMsg("");
+        setSuccessMsg("");
+        if (!window.ethereum) {
+          setErrorMsg("No browser wallet extension found. Use the 'Burner Wallet (No Extension)' button instead.");
+          return;
+        }
+        try {
+          setPendingState("connecting");
+          setPendingLabel("Connecting browser wallet...");
+
+          const browserProvider = new ethers.BrowserProvider(window.ethereum);
+          await browserProvider.send("eth_requestAccounts", []);
+          const network = await browserProvider.getNetwork();
+
+          if (network.chainId !== SEPOLIA_CHAIN_ID) {
+            await window.ethereum.request({
+              method: "wallet_switchEthereumChain",
+              params: [{ chainId: "0xaa36a7" }],
+            });
+          }
+
+          const web3Signer = await browserProvider.getSigner();
+          const addr = await web3Signer.getAddress();
+
+          setSigner(web3Signer);
+          setAccount(addr);
+          setBonusRecipient(addr);
+          setWalletMode("injected");
+
+          await loadContractData(addr);
+        } catch (err) {
+          setErrorMsg(formatError(err));
+        } finally {
+          setPendingState("");
+          setPendingLabel("");
+        }
+      };
+
+      const disconnectWallet = () => {
+        setSigner(null);
+        setAccount("");
+        setWalletMode("");
+        setErrorMsg("");
+        setSuccessMsg("");
+        setTxHash("");
+      };
+
+      const executeTx = async (label, txCallback) => {
+        setErrorMsg("");
+        setSuccessMsg("");
+        setTxHash("");
+
+        if (!signer || !account) {
+          setErrorMsg("Connect a wallet first.");
+          return;
+        }
+
+        try {
+          setPendingState("signing");
+          setPendingLabel(`${label}: Signing transaction...`);
+
+          const vault = new ethers.Contract(CONTRACT_ADDRESS, CONTRACT_ABI, signer);
+          const tx = await txCallback(vault);
+
+          setTxHash(tx.hash);
+          setPendingState("mining");
+          setPendingLabel(`${label}: Submitted to Sepolia. Waiting for block confirmation...`);
+
+          await tx.wait();
+          setSuccessMsg(`${label} confirmed on Sepolia!`);
+          await loadContractData(account);
+        } catch (err) {
+          setErrorMsg(formatError(err));
+        } finally {
+          setPendingState("");
+          setPendingLabel("");
+        }
+      };
+
+      const handleDeposit = (e) => {
+        e.preventDefault();
+        if (!depositInput || Number(depositInput) <= 0) {
+          setErrorMsg("Enter a valid ETH amount greater than 0.");
+          return;
+        }
+        executeTx(`Deposit ${depositInput} ETH`, (vault) =>
+          vault.deposit({ value: ethers.parseEther(depositInput) })
+        );
+      };
+
+      const handleWithdraw = () => {
+        if (Number(vaultBalance) <= 0) {
+          setErrorMsg("You have 0 ETH deposited in the vault.");
+          return;
+        }
+        executeTx(`Withdraw ${vaultBalance} ETH`, (vault) => vault.withdraw());
+      };
+
+      const handleClaimBonus = () => {
+        if (Number(bonusBalance) <= 0) {
+          setErrorMsg("No bonus rewards available to claim.");
+          return;
+        }
+        executeTx(`Claim ${bonusBalance} ETH Bonus`, (vault) => vault.claimBonus());
+      };
+
+      const handleCreditBonus = (e) => {
+        e.preventDefault();
+        if (!ethers.isAddress(bonusRecipient)) {
+          setErrorMsg("Enter a valid recipient address.");
+          return;
+        }
+        const parsed = ethers.parseEther(bonusAmount || "0");
+        executeTx(`Credit ${bonusAmount} ETH Bonus`, (vault) =>
+          vault.creditUserBonus(bonusRecipient, parsed, { value: parsed })
+        );
+      };
+
+      const handleTogglePause = () => {
+        executeTx(isPaused ? "Unpause Vault" : "Pause Vault", (vault) =>
+          vault.setPaused(!isPaused)
+        );
+      };
+
+      return (
+        <div className="max-w-3xl mx-auto px-4 py-10">
+          {/* Header */}
+          <header className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-6 border-b border-slate-800">
+            <div>
+              <div className="flex items-center gap-2">
+                <h1 className="text-2xl font-bold text-white">SecureVault dApp</h1>
+                <span className="text-xs px-2.5 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
+                  Sepolia Testnet
+                </span>
+              </div>
+              <p className="text-slate-400 text-sm mt-1">
+                Reentrancy-protected ETH custody & pull-payment rewards
+              </p>
+            </div>
+
+            {!account ? (
+              <div className="flex flex-wrap gap-2">
+                <button
+                  onClick={connectBurnerWallet}
+                  disabled={isBusy}
+                  className="px-4 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 font-medium text-xs transition"
+                >
+                  Burner Wallet (No Extension)
+                </button>
+                <button
+                  onClick={connectInjectedWallet}
+                  disabled={isBusy}
+                  className="px-4 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 font-medium text-xs border border-slate-700 transition"
+                >
+                  Browser Wallet
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2">
+                <span className="text-xs bg-slate-900 border border-slate-700 px-3 py-2 rounded-lg font-mono text-slate-300">
+                  {account.slice(0, 6)}...{account.slice(-4)} ({walletMode})
+                </span>
+                <button
+                  onClick={() => loadContractData(account)}
+                  disabled={isBusy}
+                  className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-300"
+                >
+                  Refresh
+                </button>
+                <button
+                  onClick={disconnectWallet}
+                  disabled={isBusy}
+                  className="px-3 py-2 rounded-lg bg-slate-900 hover:bg-rose-950 text-xs text-rose-300 border border-slate-800"
+                >
+                  Disconnect
+                </button>
+              </div>
+            )}
+          </header>
+
+          {/* Burner Wallet Faucet Helper */}
+          {walletMode === "burner" && Number(walletEth) === 0 && (
+            <div className="mt-6 p-4 rounded-xl bg-amber-500/10 border border-amber-500/40 text-xs text-amber-200 space-y-1.5">
+              <p className="font-semibold">Your Burner Wallet currently has 0 Sepolia ETH.</p>
+              <p>
+                Copy your address <code className="bg-slate-900 px-1.5 py-0.5 rounded font-mono select-all">{account}</code> and request free test ETH from{" "}
+                <a href="https://cloud.google.com/application/web3/faucet/ethereum/sepolia" target="_blank" rel="noreferrer" className="underline text-amber-300 font-medium">
+                  Google Cloud Sepolia Faucet ↗
+                </a>, then click <strong>Refresh</strong>.
+              </p>
+            </div>
+          )}
+
+          {/* Pending State Banner */}
+          {isBusy && (
+            <div className="mt-6 p-4 rounded-xl bg-sky-500/10 border border-sky-500/40 flex items-center gap-3">
+              <div className="w-5 h-5 border-2 border-sky-400 border-t-transparent rounded-full animate-spin shrink-0"></div>
+              <div className="text-sm text-sky-200">
+                <p className="font-medium">{pendingLabel}</p>
+                {txHash && (
+                  <a
+                    href={`https://sepolia.etherscan.io/tx/${txHash}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-xs underline text-sky-300 mt-0.5 inline-block"
+                  >
+                    View pending transaction on Sepolia Etherscan ↗
+                  </a>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Error Banner */}
+          {errorMsg && (
+            <div className="mt-6 p-4 rounded-xl bg-rose-500/10 border border-rose-500/40 flex items-start justify-between gap-3">
+              <p className="text-sm text-rose-300">
+                <strong>Error:</strong> {errorMsg}
+              </p>
+              <button onClick={() => setErrorMsg("")} className="text-rose-400 text-xs hover:text-rose-200">
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {/* Success Banner */}
+          {successMsg && (
+            <div className="mt-6 p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/40 flex items-start justify-between gap-3">
+              <div className="text-sm text-emerald-300">
+                <p><strong>Success:</strong> {successMsg}</p>
+                {txHash && (
+                  <a
+                    href={`https://sepolia.etherscan.io/tx/${txHash}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-xs underline text-emerald-200 mt-1 inline-block"
+                  >
+                    Inspect confirmed tx on Sepolia Etherscan ↗
+                  </a>
+                )}
+              </div>
+              <button onClick={() => setSuccessMsg("")} className="text-emerald-400 text-xs hover:text-emerald-200">
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {/* Metrics Grid */}
+          <section className="grid grid-cols-1 sm:grid-cols-4 gap-4 mt-8">
+            <div className="p-4 rounded-xl bg-slate-900 border border-slate-800">
+              <p className="text-xs text-slate-400">Wallet Balance</p>
+              <p className="text-lg font-semibold mt-1">{Number(walletEth).toFixed(4)} ETH</p>
+            </div>
+            <div className="p-4 rounded-xl bg-slate-900 border border-slate-800">
+              <p className="text-xs text-slate-400">Your Vault Deposit</p>
+              <p className="text-lg font-semibold text-indigo-400 mt-1">{Number(vaultBalance).toFixed(4)} ETH</p>
+            </div>
+            <div className="p-4 rounded-xl bg-slate-900 border border-slate-800">
+              <p className="text-xs text-slate-400">Claimable Bonus</p>
+              <p className="text-lg font-semibold text-emerald-400 mt-1">{Number(bonusBalance).toFixed(4)} ETH</p>
+            </div>
+            <div className="p-4 rounded-xl bg-slate-900 border border-slate-800">
+              <p className="text-xs text-slate-400">Vault Status</p>
+              <p className={`text-lg font-semibold mt-1 ${isPaused ? "text-amber-400" : "text-slate-100"}`}>
+                {isPaused ? "Paused" : `Active (${Number(totalVaultEth).toFixed(3)} ETH)`}
+              </p>
+            </div>
+          </section>
+
+          {/* Main User Actions */}
+          <section className="grid grid-cols-1 md:grid-cols-2 gap-6 mt-8">
+            <form onSubmit={handleDeposit} className="p-6 rounded-2xl bg-slate-900 border border-slate-800 space-y-4">
+              <h2 className="text-lg font-semibold">Deposit ETH</h2>
+              <p className="text-xs text-slate-400">
+                Safely store Sepolia ETH inside SecureVault. Protected against reentrancy.
+              </p>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Amount (Sepolia ETH)</label>
+                <input
+                  type="number"
+                  step="0.0001"
+                  min="0.0001"
+                  value={depositInput}
+                  onChange={(e) => setDepositInput(e.target.value)}
+                  disabled={isBusy}
+                  className="w-full px-3.5 py-2.5 rounded-lg bg-slate-950 border border-slate-700 text-sm focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={isBusy || !account || isPaused}
+                className="w-full py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 font-medium text-sm transition"
+              >
+                {isBusy ? "Processing..." : "Deposit ETH"}
+              </button>
+            </form>
+
+            <div className="p-6 rounded-2xl bg-slate-900 border border-slate-800 flex flex-col justify-between space-y-4">
+              <div>
+                <h2 className="text-lg font-semibold">Withdraw & Claim Rewards</h2>
+                <p className="text-xs text-slate-400 mt-1">
+                  Withdraw your full deposit or pull your credited ETH bonus independently.
+                </p>
+              </div>
+              <div className="space-y-3">
+                <button
+                  onClick={handleWithdraw}
+                  disabled={isBusy || !account || isPaused || Number(vaultBalance) <= 0}
+                  className="w-full py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 font-medium text-sm transition"
+                >
+                  Withdraw Full Balance ({Number(vaultBalance).toFixed(4)} ETH)
+                </button>
+                <button
+                  onClick={handleClaimBonus}
+                  disabled={isBusy || !account || Number(bonusBalance) <= 0}
+                  className="w-full py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 font-medium text-sm transition"
+                >
+                  Claim Bonus ({Number(bonusBalance).toFixed(4)} ETH)
+                </button>
+              </div>
+            </div>
+          </section>
+
+          {/* Owner Controls */}
+          {account && isOwner && (
+            <section className="mt-8 p-6 rounded-2xl bg-slate-900/70 border border-indigo-500/30 space-y-4">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h2 className="text-base font-semibold text-indigo-300">Owner Admin Panel</h2>
+                  <p className="text-xs text-slate-400">Restricted via OpenZeppelin onlyOwner modifier</p>
+                </div>
+                <button
+                  onClick={handleTogglePause}
+                  disabled={isBusy}
+                  className="px-4 py-2 rounded-lg bg-amber-500/20 text-amber-300 border border-amber-500/40 text-xs font-medium hover:bg-amber-500/30"
+                >
+                  {isPaused ? "Unpause Vault" : "Pause Vault"}
+                </button>
+              </div>
+
+              <form onSubmit={handleCreditBonus} className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2">
+                <input
+                  type="text"
+                  placeholder="Recipient 0x..."
+                  value={bonusRecipient}
+                  onChange={(e) => setBonusRecipient(e.target.value)}
+                  disabled={isBusy}
+                  className="px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono"
+                />
+                <input
+                  type="number"
+                  step="0.0001"
+                  min="0.0001"
+                  placeholder="Bonus ETH"
+                  value={bonusAmount}
+                  onChange={(e) => setBonusAmount(e.target.value)}
+                  disabled={isBusy}
+                  className="px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs"
+                />
+                <button
+                  type="submit"
+                  disabled={isBusy}
+                  className="py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-xs font-medium"
+                >
+                  Credit User Bonus
+                </button>
+              </form>
+            </section>
+          )}
+
+          {/* Footer */}
+          <footer className="mt-10 pt-6 border-t border-slate-800 text-center text-xs text-slate-500">
+            Contract Address:{" "}
+            <a
+              href={`https://sepolia.etherscan.io/address/${CONTRACT_ADDRESS}`}
+              target="_blank"
+              rel="noreferrer"
+              className="font-mono text-slate-400 hover:text-indigo-400 underline"
+            >
+              {CONTRACT_ADDRESS}
+            </a>
+          </footer>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+  </script>
+</body>
+</html>
